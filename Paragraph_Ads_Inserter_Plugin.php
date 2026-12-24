@@ -5,8 +5,12 @@
  * Description: Inserts ads between paragraphs in your WordPress website
  * Author:      Collin Sasse
  * Author URI:  https://collinsasse.com/wordpress-plugins/paragraph-ads-inserter-wordpress-plugin/
- * Version:     1.0.0
+ * Version:     1.0.1
  * Requires at least: 5.2
+ * Requires PHP: 7.0
+ * License:     GPLv3
+ * License URI: https://www.gnu.org/licenses/gpl-3.0.html
+ * Text Domain: paragraph-ads-inserter
  * Update URI:  https://collinsasse.com/wordpress-plugins/paragraph-ads-inserter-wordpress-plugin/
  */
 
@@ -47,8 +51,8 @@ final class Paragraph_Ads_Inserter {
 
     public static function admin_menu() {
         add_options_page(
-            'Paragraph Ads',
-            'Paragraph Ads',
+            esc_html__('Paragraph Ads', 'paragraph-ads-inserter'),
+            esc_html__('Paragraph Ads', 'paragraph-ads-inserter'),
             'manage_options',
             'paragraph-ads-inserter',
             [__CLASS__, 'render_settings_page']
@@ -59,21 +63,25 @@ final class Paragraph_Ads_Inserter {
         register_setting(
             'pai_settings_group',
             self::OPTION,
-            ['sanitize_callback' => [__CLASS__, 'sanitize_settings']]
+            [
+                'type'              => 'array',
+                'sanitize_callback' => [__CLASS__, 'sanitize_settings'],
+                'show_in_rest'      => false,
+            ]
         );
 
         add_settings_section(
             'pai_main_section',
-            'Ad Insertion Settings',
+            esc_html__('Ad Insertion Settings', 'paragraph-ads-inserter'),
             function () {
-                echo '<p>Configure where ads show, who sees them, the ad HTML, and which paragraph numbers to insert after.</p>';
+                echo '<p>' . esc_html__('Configure where ads show, who sees them, the ad HTML, and which paragraph numbers to insert after.', 'paragraph-ads-inserter') . '</p>';
             },
             'paragraph-ads-inserter'
         );
 
         add_settings_field(
             'pai_where',
-            'Where to show ads',
+            esc_html__('Where to show ads', 'paragraph-ads-inserter'),
             [__CLASS__, 'field_where'],
             'paragraph-ads-inserter',
             'pai_main_section'
@@ -81,7 +89,7 @@ final class Paragraph_Ads_Inserter {
 
         add_settings_field(
             'pai_roles',
-            'Show ads to user groups',
+            esc_html__('Show ads to user groups', 'paragraph-ads-inserter'),
             [__CLASS__, 'field_roles'],
             'paragraph-ads-inserter',
             'pai_main_section'
@@ -89,7 +97,7 @@ final class Paragraph_Ads_Inserter {
 
         add_settings_field(
             'pai_ad_code',
-            'Ad HTML code',
+            esc_html__('Ad HTML code', 'paragraph-ads-inserter'),
             [__CLASS__, 'field_ad_code'],
             'paragraph-ads-inserter',
             'pai_main_section'
@@ -97,7 +105,7 @@ final class Paragraph_Ads_Inserter {
 
         add_settings_field(
             'pai_paragraphs',
-            'Insert after paragraph numbers',
+            esc_html__('Insert after paragraph numbers', 'paragraph-ads-inserter'),
             [__CLASS__, 'field_paragraphs'],
             'paragraph-ads-inserter',
             'pai_main_section'
@@ -105,93 +113,112 @@ final class Paragraph_Ads_Inserter {
     }
 
     public static function sanitize_settings($input): array {
-        $defaults = self::defaults();
-        $out = is_array($input) ? array_merge($defaults, $input) : $defaults;
+        $current = self::get_settings();
+
+        // Nothing usable submitted: keep what is already saved.
+        if (!is_array($input)) return $current;
+
+        $out = self::defaults();
 
         // Where
         $out['show_posts'] = !empty($input['show_posts']) ? 1 : 0;
         $out['show_pages'] = !empty($input['show_pages']) ? 1 : 0;
 
-        // Roles
-        $out['roles'] = [];
-        if (!empty($input['roles']) && is_array($input['roles'])) {
-            foreach ($input['roles'] as $role) {
-                $out['roles'][] = sanitize_key($role);
-            }
-            $out['roles'] = array_values(array_unique($out['roles']));
-        }
+        // Roles (only ones registered on this site)
+        $submitted_roles = isset($input['roles']) && is_array($input['roles']) ? $input['roles'] : [];
+        $submitted_roles = array_map('strval', array_filter($submitted_roles, 'is_scalar'));
+        $known_roles     = array_map('strval', array_keys(wp_roles()->roles));
+        $out['roles']    = array_values(array_intersect($known_roles, $submitted_roles));
 
         // Guests
         $out['guests'] = !empty($input['guests']) ? 1 : 0;
 
-        // Paragraph list
-        $out['paragraphs'] = isset($input['paragraphs']) ? trim((string)$input['paragraphs']) : $defaults['paragraphs'];
+        // Paragraph list, normalized to "2,5,9"
+        if (isset($input['paragraphs'])) {
+            $paragraphs = is_scalar($input['paragraphs']) ? (string)$input['paragraphs'] : '';
+            $out['paragraphs'] = implode(',', self::parse_paragraph_targets($paragraphs));
+        }
 
-        // Ad code: allow raw HTML for users with unfiltered_html, otherwise KSES it.
-        $raw = isset($input['ad_code']) ? (string)$input['ad_code'] : '';
-        $raw = wp_unslash($raw);
+        // Ad code. The Settings API has already unslashed this value.
+        $ad_code = isset($input['ad_code']) && is_scalar($input['ad_code']) ? (string)$input['ad_code'] : '';
 
         if (current_user_can('unfiltered_html')) {
-            $out['ad_code'] = $raw;
+            $out['ad_code'] = $ad_code;
+        } elseif (self::normalize_code($ad_code) === self::normalize_code($current['ad_code'])) {
+            // Unchanged, so saving other settings leaves the existing code alone.
+            $out['ad_code'] = $current['ad_code'];
         } else {
-            $out['ad_code'] = wp_kses_post($raw);
+            $out['ad_code'] = wp_kses_post($ad_code);
         }
 
         return $out;
     }
 
+    /**
+     * Browsers change line endings and drop a leading newline in textareas,
+     * so ignore those differences when comparing code.
+     */
+    private static function normalize_code(string $code): string {
+        return trim(str_replace(["\r\n", "\r"], "\n", $code));
+    }
+
     private static function get_settings(): array {
         $s = get_option(self::OPTION, []);
         if (!is_array($s)) $s = [];
-        return array_merge(self::defaults(), $s);
+
+        $defaults = self::defaults();
+        $s = array_merge($defaults, array_intersect_key($s, $defaults));
+
+        $s['roles']      = is_array($s['roles']) ? $s['roles'] : [];
+        $s['ad_code']    = is_scalar($s['ad_code']) ? (string)$s['ad_code'] : '';
+        $s['paragraphs'] = is_scalar($s['paragraphs']) ? (string)$s['paragraphs'] : '';
+
+        return $s;
     }
 
     public static function field_where() {
         $s = self::get_settings();
-        $posts_checked = !empty($s['show_posts']) ? 'checked' : '';
-        $pages_checked = !empty($s['show_pages']) ? 'checked' : '';
 
         echo '<label style="display:block; margin-bottom:8px;">';
-        echo '<input type="checkbox" name="'.esc_attr(self::OPTION).'[show_posts]" value="1" '.$posts_checked.'> ';
-        echo 'Posts (single post view)';
+        echo '<input type="checkbox" name="'.esc_attr(self::OPTION).'[show_posts]" value="1" '.checked(!empty($s['show_posts']), true, false).'> ';
+        echo esc_html__('Posts (single post view)', 'paragraph-ads-inserter');
         echo '</label>';
 
         echo '<label style="display:block; margin-bottom:8px;">';
-        echo '<input type="checkbox" name="'.esc_attr(self::OPTION).'[show_pages]" value="1" '.$pages_checked.'> ';
-        echo 'Pages (single page view)';
+        echo '<input type="checkbox" name="'.esc_attr(self::OPTION).'[show_pages]" value="1" '.checked(!empty($s['show_pages']), true, false).'> ';
+        echo esc_html__('Pages (single page view)', 'paragraph-ads-inserter');
         echo '</label>';
 
-        echo '<p class="description">If both are unchecked, ads will not show anywhere.</p>';
+        echo '<p class="description">' . esc_html__('If both are unchecked, ads will not show anywhere.', 'paragraph-ads-inserter') . '</p>';
     }
 
     public static function field_roles() {
         $s = self::get_settings();
 
-        $guests_checked = !empty($s['guests']) ? 'checked' : '';
         echo '<label style="display:block; margin-bottom:10px;">';
-        echo '<input type="checkbox" name="'.esc_attr(self::OPTION).'[guests]" value="1" '.$guests_checked.'> ';
-        echo 'Logged-out visitors (guests)';
+        echo '<input type="checkbox" name="'.esc_attr(self::OPTION).'[guests]" value="1" '.checked(!empty($s['guests']), true, false).'> ';
+        echo esc_html__('Logged-out visitors (guests)', 'paragraph-ads-inserter');
         echo '</label>';
 
         $wp_roles = wp_roles();
         $roles = $wp_roles ? $wp_roles->roles : [];
 
         if (empty($roles)) {
-            echo '<em>No roles found.</em>';
+            echo '<em>' . esc_html__('No roles found.', 'paragraph-ads-inserter') . '</em>';
             return;
         }
 
         echo '<div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:6px 16px; max-width:900px;">';
         foreach ($roles as $slug => $role) {
-            $checked = in_array($slug, (array)$s['roles'], true) ? 'checked' : '';
+            $slug = (string)$slug;
             echo '<label style="display:block;">';
-            echo '<input type="checkbox" name="'.esc_attr(self::OPTION).'[roles][]" value="'.esc_attr($slug).'" '.$checked.'> ';
-            echo esc_html($role['name']).' <span style="opacity:.7;">('.esc_html($slug).')</span>';
+            echo '<input type="checkbox" name="'.esc_attr(self::OPTION).'[roles][]" value="'.esc_attr($slug).'" '.checked(in_array($slug, $s['roles'], true), true, false).'> ';
+            echo esc_html(translate_user_role($role['name'])).' <span style="opacity:.7;">('.esc_html($slug).')</span>';
             echo '</label>';
         }
         echo '</div>';
 
-        echo '<p class="description" style="margin-top:10px;">If none are checked (and guests is off), ads will not display.</p>';
+        echo '<p class="description" style="margin-top:10px;">' . esc_html__('If none are checked (and guests is off), ads will not display.', 'paragraph-ads-inserter') . '</p>';
     }
 
     public static function field_ad_code() {
@@ -199,32 +226,47 @@ final class Paragraph_Ads_Inserter {
         echo '<textarea name="'.esc_attr(self::OPTION).'[ad_code]" rows="10" style="width:100%; max-width:900px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;">'
             . esc_textarea($s['ad_code']) .
             '</textarea>';
-        echo '<p class="description">Paste your ad HTML here (e.g., AdSense script, affiliate widget). It will be inserted as-is.</p>';
+        echo '<p class="description">' . esc_html__('Paste your ad HTML here (e.g., AdSense script, affiliate widget). It will be inserted as-is.', 'paragraph-ads-inserter') . '</p>';
+        if (!current_user_can('unfiltered_html')) {
+            echo '<p class="description">' . esc_html__('Your account can only save basic HTML here. Scripts and similar tags are removed if you change this code.', 'paragraph-ads-inserter') . '</p>';
+        }
     }
 
     public static function field_paragraphs() {
         $s = self::get_settings();
         echo '<input type="text" name="'.esc_attr(self::OPTION).'[paragraphs]" value="'.esc_attr($s['paragraphs']).'" style="width:100%; max-width:420px;" placeholder="2,5,9" />';
-        echo '<p class="description">Comma-separated list of paragraph numbers to insert AFTER (e.g., <code>2,5,9</code>). Paragraph #1 is the first <code>&lt;p&gt;...&lt;/p&gt;</code> in the post content.</p>';
+        echo '<p class="description">';
+        printf(
+            /* translators: 1: example list of paragraph numbers, 2: example paragraph markup */
+            esc_html__('Comma-separated list of paragraph numbers to insert AFTER (e.g., %1$s). Paragraph #1 is the first %2$s in the post content.', 'paragraph-ads-inserter'),
+            '<code>2,5,9</code>',
+            '<code>&lt;p&gt;...&lt;/p&gt;</code>'
+        );
+        echo '</p>';
     }
 
     public static function render_settings_page() {
         if (!current_user_can('manage_options')) return;
 
         echo '<div class="wrap">';
-        echo '<h1>Paragraph Ads</h1>';
+        echo '<h1>' . esc_html__('Paragraph Ads', 'paragraph-ads-inserter') . '</h1>';
         echo '<form method="post" action="options.php">';
         settings_fields('pai_settings_group');
         do_settings_sections('paragraph-ads-inserter');
-        submit_button('Save Settings');
+        submit_button(__('Save Settings', 'paragraph-ads-inserter'));
         echo '</form>';
+
+        $link = '<a href="' . esc_url('https://collinsasse.com/wordpress-plugins/paragraph-ads-inserter-wordpress-plugin/') . '">';
+        echo '<p style="margin-top:4em;"><big>';
+        printf(
+            /* translators: 1: opening link tag, 2: closing link tag */
+            esc_html__('If you are using this plugin, please consider %1$sbuying me a coffee as a thank-you%2$s. Also, this plugin does not auto-update, please %1$scheck my website%2$s every now and then for updates, fixes, and changes.', 'paragraph-ads-inserter'),
+            $link, // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Built above with esc_url().
+            '</a>'
+        );
+        echo '</big></p>';
+
         echo '</div>';
-        
-        $help = 'https://collinsasse.com/wordpress-plugins/paragraph-ads-inserter-wordpress-plugin/';
-
-
-		echo '<br><br><br><br><big>If you are using this plugin, please consider <a href="' . esc_url($help) . '">buying me a coffee as a thank-you</a>. Also, this plugin does not auto-update, please <a href="' . esc_url($help) . '">check my website</a> every now and then for updates, fixes, and changes.</big>';
-	
     }
 
     private static function should_show_ads_to_viewer(array $settings): bool {
@@ -235,7 +277,7 @@ final class Paragraph_Ads_Inserter {
         $user = wp_get_current_user();
         if (!$user || empty($user->roles)) return false;
 
-        $allowed = (array)$settings['roles'];
+        $allowed = $settings['roles'];
         foreach ($user->roles as $r) {
             if (in_array($r, $allowed, true)) return true;
         }
@@ -254,6 +296,17 @@ final class Paragraph_Ads_Inserter {
         if (is_singular('page') && !empty($settings['show_pages'])) return true;
 
         return false;
+    }
+
+    private static function is_requested_content(): bool {
+        // Skip auto-generated excerpts
+        if (doing_filter('get_the_excerpt')) return false;
+
+        // Skip other posts rendered on the same page (e.g., related posts)
+        if (get_the_ID() !== get_queried_object_id()) return false;
+
+        // Skip the password form
+        return !post_password_required();
     }
 
     private static function parse_paragraph_targets(string $raw): array {
@@ -278,15 +331,16 @@ final class Paragraph_Ads_Inserter {
         $s = self::get_settings();
 
         if (!self::should_show_ads_on_this_request($s)) return $content;
+        if (!self::is_requested_content()) return $content;
         if (!self::should_show_ads_to_viewer($s)) return $content;
 
-        $ad_code = trim((string)$s['ad_code']);
+        $ad_code = trim($s['ad_code']);
         if ($ad_code === '') return $content;
 
         // Avoid double-injection
         if (strpos($content, '<!--PAI_AD_MARKER-->') !== false) return $content;
 
-        $targets = self::parse_paragraph_targets((string)$s['paragraphs']);
+        $targets = self::parse_paragraph_targets($s['paragraphs']);
         if (empty($targets)) return $content;
 
         // Must have paragraphs
@@ -296,7 +350,7 @@ final class Paragraph_Ads_Inserter {
 
         $ad_wrapper = function(int $pnum) use ($ad_code) {
             return "\n<!--PAI_AD_MARKER-->\n" .
-                '<div class="pai-ad pai-ad-after-p' . (int)$pnum . '" aria-label="Advertisement">' .
+                '<div class="pai-ad pai-ad-after-p' . (int)$pnum . '" aria-label="' . esc_attr__('Advertisement', 'paragraph-ads-inserter') . '">' .
                 $ad_code .
                 "</div>\n";
         };
